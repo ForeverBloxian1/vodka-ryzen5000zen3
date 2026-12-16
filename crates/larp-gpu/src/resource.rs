@@ -1427,11 +1427,11 @@ pub(crate) enum Left {
 /// castable to `format`, of the shape [`alias_of`] takes: the view is a
 /// view of it. `Err`: why the view is left to the copy. `None`: no such
 /// pair at that address.
-pub(crate) fn cast_at(
+pub(crate) fn cast_at<'a>(
     address: u64,
     desc: &[u32; 14],
     format: u32,
-) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+) -> Option<Result<(This, &'a std::sync::Arc<HostTexture>), Left>> {
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
@@ -1450,7 +1450,8 @@ pub(crate) fn cast_at(
     // shortcut: as for `alias_of`'s answer, the texture is used after the
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
-    match hosted(written, true) {
+    // By reference ([`hosted_ref`]): the caller only looks.
+    match hosted_ref(written, true) {
         Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
         _ => Some(Err(Left::NotCastable)),
     }
@@ -1529,12 +1530,16 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.get().is_none()
 }
 
-/// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
 /// [`hosted`] by reference: the made pair lives in the resource's
 /// `OnceLock` until the title releases it, so the hot path returns it
 /// without cloning (and dropping) two shared `Arc`s, whose counts every
 /// translator would otherwise bounce between cores per view.
+///
+/// The lifetime is the caller's word, which nothing here checks: `'a` must
+/// end before the title can release `this`, which it does only after the
+/// lists that name it ran. A caller uses the reference while it translates
+/// the command or view that names the texture, and clones the `Arc`s for
+/// anything kept longer (a list's holds, a kept view).
 fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1548,11 +1553,15 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
             r.host.made.get()?
         }
     };
-    // SAFETY: as in `host_resource`: the resource keeps its made pair
-    // until the title releases it; callers hold the resource that long.
+    // SAFETY: the pair is set once and taken only when the resource is
+    // dropped, at the title's last release; a title releases a texture
+    // only after the lists that name it ran, and callers let go of the
+    // reference before that (above).
     Some(unsafe { &*std::ptr::from_ref(made) })
 }
 
+/// The host side of title texture `this`: made now if it is not there and
+/// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
@@ -2646,9 +2655,6 @@ impl Drop for Resource {
                 }
             }
         }
-        // Retire staged views before taking the host copy: kept views hold a
-        // host resource clone that must drop first.
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
         if made
@@ -2656,14 +2662,17 @@ impl Drop for Resource {
             .is_some_and(|(h, _)| std::sync::Arc::strong_count(h) > 1)
         {
             // Before lists held their textures, this freed a texture that
-            // lists not yet run still named (a GPU page fault).
+            // lists not yet run still named (a GPU page fault). (A staged
+            // view of the texture not yet let go holds it too,
+            // `crate::descriptor::stage`'s `Kept::texture`.)
             static OUTLIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = OUTLIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 tracing::debug!(
                     n,
                     desc = ?self.desc,
-                    "a title texture was released while a list not yet reset holds its host copy"
+                    "a title texture was released while a list not yet reset, or a staged view not yet let go, \
+                     holds its host copy"
                 );
             }
         }
@@ -2679,6 +2688,7 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(

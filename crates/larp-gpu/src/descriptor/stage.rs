@@ -481,6 +481,13 @@ impl Drop for FrameSet {
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         SETS[0].fetch_sub(1, Relaxed);
+        // No list can name an empty set. Account for it as usual without
+        // queuing one empty record per exited thread behind a live list.
+        if inner.slots.is_empty() {
+            count(N::EndedSets);
+            drop(Ended::Set(inner));
+            return;
+        }
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
@@ -691,6 +698,18 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// concurrent making to be retried, never clear a published unrelated view.
 static MIP_VERSIONS: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 
+/// An unmade view may become available without moving a staged slot.
+/// Retry placeholders without invalidating unrelated buffer or texture views.
+static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn published() -> u64 {
+    PUBLISHED.load(Acquire)
+}
+
+pub(crate) fn note_published() {
+    PUBLISHED.fetch_add(1, Release);
+}
+
 fn mip_version(handle: u64) -> &'static AtomicU64 {
     &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
 }
@@ -727,6 +746,7 @@ pub(crate) fn mips_changed(handles: &[u64]) {
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
+    note_published();
 }
 
 fn clear_answer(entry: Option<&Entry>, generation: u32) {
@@ -927,7 +947,21 @@ impl Hasher for KeyHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        // Byte-view records and promoted table slots reach us as byte
+        // slices. Mix a word at a time, even when the slice is unaligned.
+        let (words, mut tail) = bytes.as_chunks::<8>();
+        if !words.is_empty() {
+            self.write_usize(bytes.len());
+            for &word in words {
+                self.write_u64(u64::from_ne_bytes(word));
+            }
+            // An odd number of slots leaves one more u32 to mix.
+            if let Some((slot, rest)) = tail.split_first_chunk::<4>() {
+                self.write_u32(u32::from_ne_bytes(*slot));
+                tail = rest;
+            }
+        }
+        for &b in tail {
             self.write_u64(u64::from(b));
         }
     }
@@ -2258,15 +2292,7 @@ static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
-        let mine = Arc::new(Mutex::new(Mine {
-            slots: Vec::new(),
-            set: FrameSet::new(),
-            framed_in: 0,
-            fallback: Map::default(),
-            made: 0,
-            heap: Vec::new(),
-            heap_told: u64::MAX,
-        }));
+        let mine = Arc::new(Mutex::new(Mine::new()));
         MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
         mine
     };
@@ -2279,6 +2305,22 @@ fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
 }
 
 impl Mine {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            set: FrameSet::new(),
+            framed_in: 0,
+            fallback: Map::default(),
+            made: 0,
+            heap: Vec::new(),
+            heap_told: u64::MAX,
+        }
+    }
+
+    fn idle(&self, frame: u64) -> bool {
+        frame >= self.framed_in + 4 * SWEEP_FRAMES
+    }
+
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
     fn begin(&mut self) {
@@ -2393,26 +2435,15 @@ impl Mine {
     }
 }
 
-/// Clears entry `e`'s published key if it still answers `generation`.
-fn clear_released_key(e: &Entry, generation: u32) {
-    let key = e.key.load(Acquire);
-    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-        moved_now();
-        count(N::Cleared);
-    }
-}
-
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked; returns whether entry `i`'s page
-/// exists so the caller can retire any kept view after dropping `VIEWS`.
+/// Called with the view table locked. Returns whether the page exists so
+/// the caller can retire any kept view after dropping `VIEWS`.
 pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    let Some(e) = entry_made(i) else {
-        return false;
-    };
-    clear_released_key(e, generation);
-    true
+    let entry = entry_made(i);
+    clear_answer(entry, generation);
+    entry.is_some()
 }
 
 /// Retires table entry `i`'s kept view for `generation` after `VIEWS` has
@@ -2431,7 +2462,7 @@ fn forgot_in(
     if (held.as_ref()?.key >> 32) as u32 != generation {
         return None;
     }
-    clear_released_key(e, generation);
+    clear_answer(Some(e), generation);
     e.used.store(0, Relaxed);
     // Its key cleared, then its place: it answers no more, and ends.
     e.view.store(std::ptr::null_mut(), Release);
@@ -2456,9 +2487,7 @@ pub(crate) fn retire_released(entries: &[(u32, u32)]) {
         .iter()
         .filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation))
         .collect();
-    if !retired.is_empty() {
-        retire_all(retired);
-    }
+    retire_all(retired);
 }
 
 /// Whether `view` is one the title made of no resource: a null view of its
@@ -2639,11 +2668,52 @@ pub(crate) fn sweep() {
     if !sweep.visits(0) {
         return;
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_mines(&MINES, frame, |slots| {
+        if let Some(heap) = heap() {
+            heap.free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(slots);
+        }
+    });
+}
+
+fn sweep_mines(
+    registry: &Mutex<Vec<Arc<Mutex<Mine>>>>,
+    frame: u64,
+    mut recycle: impl FnMut(&mut Vec<u32>),
+) {
+    let (mines, exited) = {
+        let mut all = registry.lock().unwrap_or_else(|e| e.into_inner());
+        // The thread and any earlier sweep each hold an Arc. Only the
+        // registry can still see a unique entry. Keep the usual grace
+        // period for a set that published views before the thread exited.
+        let exited: Vec<_> = all
+            .extract_if(.., |m| {
+                // Skip the exclusive ownership check for active threads.
+                if Arc::strong_count(m) != 1 {
+                    return false;
+                }
+                let Some(m) = Arc::get_mut(m) else {
+                    return false;
+                };
+                let mine = m.get_mut().unwrap_or_else(|e| e.into_inner());
+                mine.made == 0 || mine.idle(frame)
+            })
+            .collect();
+        (all.clone(), exited)
+    };
+    // Only unused slots go straight back. Drop the set outside the registry
+    // lock so its published slots still retire in list order via FrameSet.
+    for mine in exited {
+        let mut mine = mine.lock().unwrap_or_else(|e| e.into_inner());
+        if !mine.slots.is_empty() {
+            recycle(&mut mine.slots);
+        }
+    }
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+        if mine.idle(frame) {
             mine.next_set(frame);
         }
     }
@@ -3074,6 +3144,109 @@ mod tests {
     }
 
     #[test]
+    fn key_hasher_mixes_each_word_and_trailing_byte() {
+        let hash = |bytes: &[u8]| {
+            let mut h = KeyHasher::default();
+            h.write_usize(0x1234);
+            h.write(bytes);
+            h.finish()
+        };
+        let mut data: [u8; 65] = std::array::from_fn(|i| i as u8);
+        let mut expected = KeyHasher::default();
+        expected.write_usize(0x1234);
+        expected.write_usize(12);
+        expected.write_u64(u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8]));
+        expected.write_u32(u32::from_ne_bytes([9, 10, 11, 12]));
+        assert_eq!(hash(&data[1..13]), expected.finish());
+
+        for len in 0..=64 {
+            let bytes = &mut data[1..1 + len];
+            let original = hash(bytes);
+            for i in 0..len {
+                bytes[i] ^= 0x80;
+                assert_ne!(hash(bytes), original, "length {len}, byte {i}");
+                bytes[i] ^= 0x80;
+            }
+        }
+    }
+
+    #[test]
+    fn promoted_table_keys_match_borrowed_slots_after_growth() {
+        let mut bundles = crate::host::FastMap::default();
+        for i in 0..128u32 {
+            bundles.insert(vec![7, i, 9, 0x1234, 0x8000_0000], i);
+        }
+        for i in 0..128u32 {
+            let slots = [7, i, 9, 0x1234, 0x8000_0000];
+            assert_eq!(bundles.get(slots.as_slice()), Some(&i));
+            assert_eq!(bundles.get(&slots[..4]), None);
+            assert_eq!(bundles.get([7, i, 9, 0x1234, 0].as_slice()), None);
+        }
+    }
+
+    #[test]
+    fn exited_threads_return_unused_slots_once_outside_the_registry_lock() {
+        let registry = Mutex::new(Vec::new());
+        let mut free = Vec::new();
+        let earlier_sweep = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    thread_local! {
+                        static OWNER: Arc<Mutex<Mine>> = Arc::new(Mutex::new(Mine::new()));
+                    }
+                    OWNER.with(|mine| {
+                        registry.lock().unwrap().push(mine.clone());
+                        mine.lock().unwrap().slots.extend(0..BLOCK);
+                    });
+                    sweep_mines(&registry, 100, |_| panic!("thread still owns its slots"));
+                    registry.lock().unwrap().clone()
+                })
+                .join()
+                .unwrap()
+        });
+        sweep_mines(&registry, 104, |_| {
+            panic!("another sweep still holds the entry")
+        });
+        drop(earlier_sweep);
+        let mut live = Live::default();
+        live.begin();
+        sweep_mines(&registry, 108, |slots| {
+            assert!(registry.try_lock().unwrap().is_empty());
+            free.append(slots);
+        });
+        sweep_mines(&registry, 112, |_| panic!("slots returned twice"));
+        assert_eq!(free, (0..BLOCK).collect::<Vec<_>>());
+        let waiting = ORDER
+            .lock()
+            .unwrap()
+            .ended
+            .iter()
+            .any(|(_, ended)| matches!(ended, Ended::Set(inner) if inner.slots.is_empty()));
+        assert!(!waiting);
+        live.end();
+    }
+
+    #[test]
+    fn exited_thread_keeps_the_frame_set_until_idle() {
+        let mut mine = Mine::new();
+        mine.framed_in = 10;
+        mine.made = 1;
+        mine.slots.push(5);
+        let serial = mine.set.serial;
+        let registry = Mutex::new(vec![Arc::new(Mutex::new(mine))]);
+        let idle = 10 + 4 * SWEEP_FRAMES;
+        sweep_mines(&registry, idle - 1, |_| panic!("set still recent"));
+        assert_eq!(
+            registry.lock().unwrap()[0].lock().unwrap().set.serial,
+            serial
+        );
+        let mut free = Vec::new();
+        sweep_mines(&registry, idle, |slots| free.append(slots));
+        assert_eq!(free, [5]);
+        assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn striped_sweep_visits_each_page_shard_and_thread_set_once_per_cycle() {
         let swept = AtomicU64::new(0);
         for cycle in 0..3 {
@@ -3282,9 +3455,11 @@ mod tests {
     fn mip_exchange_catches_concurrent_making_without_flushing_buffer_history() {
         let handle = crate::mips::HANDLE | (1 << 24) | 37;
         let stamp = seq();
+        let publication = published();
         let before = mip_version(handle).load(SeqCst);
         let neighbor = mip_version(handle + 1).load(SeqCst);
         mips_changed(&[handle]);
+        assert_ne!(published(), publication);
         assert_eq!(seq(), stamp);
         assert!(met_while_made((handle, handle + 1), stamp, before));
         assert!(!met_while_made((handle + 1, handle + 2), stamp, neighbor));
@@ -3472,7 +3647,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get_or_insert_with(Ranged::default)
-                .insert(idx, 1, a, b);
+                .insert(idx, (key_val >> 32) as u32, a, b);
         }
         let kept = fake_kept(key_val, range);
         // Write order matches `put_kept`: held entry, then `view`, then `key`.
@@ -3554,6 +3729,9 @@ mod tests {
         let token = Box::new(1u8);
         let resource = std::ptr::from_ref(token.as_ref()) as usize;
         let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        // The alias pool needs these keys before resource release calls forget.
+        let key = u64::from(generation) << 32 | u64::from(idx);
+        assert_eq!(super::super::pool_view_keys(resource), [key]);
         let range = (0x2000, 0x2100);
         let mut live = Live::default();
         live.begin();
@@ -3588,6 +3766,7 @@ mod tests {
         });
 
         assert!(matches!(take_kept(idx, generation), Got::Gone));
+        assert!(super::super::pool_view_keys(resource).is_empty());
         assert!(e.view.load(Acquire).is_null(), "released view pointer must be cleared");
         assert!(e.kept.lock().unwrap().is_none(), "released kept view must retire immediately, not wait for sweep");
         assert_eq!(page.live.load(Acquire), 0, "page live count must return to zero on retirement");

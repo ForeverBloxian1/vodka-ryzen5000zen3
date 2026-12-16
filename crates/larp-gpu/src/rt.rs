@@ -391,20 +391,69 @@ impl Drop for Range {
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
 /// positions' pool ([`Pool`]) and each buffer of the prebuilt structures ([`Slab`]) are one.
-struct Runs(BTreeMap<u64, u64>);
+struct Runs {
+    free: BTreeMap<u64, u64>,
+    /// Every run starting before `resume` has at most `prefix_max` bytes.
+    /// Use `u64::MAX` when the bound covers the whole map.
+    resume: u64,
+    prefix_max: u64,
+}
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs(BTreeMap::from([(0, len)]))
+        Runs {
+            free: BTreeMap::from([(0, len)]),
+            resume: 0,
+            prefix_max: 0,
+        }
     }
 
-    /// The first free run of `len` bytes.
+    /// Skip the prefix only if even its upper bound is too small. A smaller
+    /// request can still take an earlier run without invalidating the bound:
+    /// taking bytes only shortens a run and moves its start to the right.
+    fn find(&mut self, len: u64) -> Option<(u64, u64)> {
+        let start = if len > self.prefix_max {
+            self.resume
+        } else {
+            0
+        };
+        if start == u64::MAX {
+            return None;
+        }
+        let mut largest = if start == 0 { 0 } else { self.prefix_max };
+        for (&at, &free) in self.free.range(start..) {
+            if free < len {
+                largest = largest.max(free);
+                continue;
+            }
+            if at >= self.resume {
+                self.resume = at;
+                self.prefix_max = largest;
+            }
+            return Some((at, free));
+        }
+        self.resume = u64::MAX;
+        self.prefix_max = largest;
+        None
+    }
+
+    /// Take `len` bytes from the first run that fits.
     fn take(&mut self, len: u64) -> Option<u64> {
-        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
-        self.0.remove(&at);
+        // No search needed on an unfragmented buffer.
+        let (at, free) = if self.free.len() <= 1 {
+            let entry = self.free.first_entry()?;
+            if *entry.get() < len {
+                return None;
+            }
+            entry.remove_entry()
+        } else {
+            let (at, free) = self.find(len)?;
+            self.free.remove(&at);
+            (at, free)
+        };
         if free > len {
-            self.0.insert(at + len, free - len);
+            self.free.insert(at + len, free - len);
         }
         Some(at)
     }
@@ -412,17 +461,75 @@ impl Runs {
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.0.range(..at).next_back()
+        if let Some((&before, &l)) = self.free.range(..at).next_back()
             && before + l == at
         {
-            self.0.remove(&before);
+            self.free.remove(&before);
             from = before;
             n += l;
         }
-        if let Some(l) = self.0.remove(&(at + len)) {
+        if let Some(l) = self.free.remove(&(at + len)) {
             n += l;
         }
-        self.0.insert(from, n);
+        // A returned range can join both neighbours. Check the combined
+        // run before letting a later search skip it.
+        if from < self.resume && n > self.prefix_max {
+            self.resume = from;
+        }
+        self.free.insert(from, n);
+    }
+}
+
+#[cfg(test)]
+mod runs_tests {
+    use super::Runs;
+
+    #[test]
+    fn first_fit_after_a_miss_and_a_two_sided_merge() {
+        let mut runs = Runs::new(256);
+        assert_eq!(runs.take(272), None);
+        for i in 0..8 {
+            assert_eq!(runs.take(32), Some(i * 32));
+        }
+        assert_eq!(runs.take(16), None);
+        for at in [32, 96, 160] {
+            runs.give(at, 32);
+        }
+        assert_eq!(runs.take(48), None);
+        assert_eq!(runs.take(64), None);
+        assert_eq!(runs.take(32), Some(32));
+        runs.give(32, 32);
+        runs.give(64, 32);
+        assert_eq!(runs.take(80), Some(32));
+        assert_eq!(runs.take(16), Some(112));
+        assert_eq!(runs.take(32), Some(160));
+    }
+
+    #[test]
+    fn first_fit_matches_a_linear_search_during_reuse() {
+        let mut runs = Runs::new(4096);
+        let mut live = [None; 64];
+        let mut seed = 1u32;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let slot = &mut live[(seed >> 26) as usize];
+            if let Some((at, len)) = slot.take() {
+                runs.give(at, len);
+            }
+            let len = u64::from(1 + (seed >> 16) % 12) * 16;
+            let first = runs
+                .free
+                .iter()
+                .find(|&(_, &n)| n >= len)
+                .map(|(&at, _)| at);
+            let taken = runs.take(len);
+            assert_eq!(taken, first);
+            *slot = taken.map(|at| (at, len));
+        }
+        for (at, len) in live.into_iter().flatten() {
+            runs.give(at, len);
+        }
+        assert_eq!(runs.take(4096), Some(0));
     }
 }
 
@@ -1609,8 +1716,15 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<Structures>> {
-    MAP.write().unwrap_or_else(|e| e.into_inner())
+    let guard = MAP.write().unwrap_or_else(|e| e.into_inner());
+    MAP_EPOCH.fetch_add(1, Ordering::Relaxed);
+    guard
 }
+
+/// Changes of [`MAP`]: bumped under its write lock by every taker ([`map`]), so what a reader
+/// saw under the read lock with the count read beside it stands while the count is unchanged
+/// ([`heap_structures`]' memo).
+static MAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn map_read() -> std::sync::RwLockReadGuard<'static, Option<Structures>> {
@@ -1925,7 +2039,7 @@ const LIVE_SCOPED: usize = 4;
 
 /// The [`Live`]s made at one count of [`BOTTOMS`]: the one every list may
 /// use, and those scoped to one list ([`Live::list`]). Entries of an older
-/// count are let go of when one of a newer count is kept.
+/// count leave the cache on replacement or in [`trim_live_tables`].
 struct LiveCache<T> {
     at: u64,
     shared: Option<Arc<T>>,
@@ -1981,8 +2095,39 @@ impl<T> LiveCache<T> {
     }
 }
 
+/// A change of bottom levels can be followed by a long gap with no top-level
+/// builds. No list can reuse the old tables then, but the cache still holds
+/// their position ranges, slab leases and sparse spans. Retire them only if
+/// already obsolete at the previous sweep, letting normal rebuilds evict them.
+fn take_stale_tables<T>(
+    cache: &std::sync::RwLock<LiveCache<T>>,
+    current: u64,
+    previous: &AtomicU64,
+) -> Option<LiveCache<T>> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    // Skip a busy cache. In particular a rebuild can be uploading a table.
+    let mut kept = cache.try_write().ok()?;
+    if kept.at >= cutoff || (kept.shared.is_none() && kept.scoped.iter().all(Option::is_none)) {
+        return None;
+    }
+    let empty = LiveCache {
+        at: current,
+        ..LiveCache::new()
+    };
+    Some(std::mem::replace(&mut *kept, empty))
+}
+
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
 static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
+
+/// Once per host sweep. Retire outside the cache lock. Recordings and
+/// standing top levels keep their own references to the resources they use.
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
+        crate::host::retire(old);
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): one made while no bottom level changed since that
 /// `list` may use, else made here (the map is locked for the reading of its entries only).
@@ -2341,9 +2486,7 @@ fn unbuilt_rt_guard_defaults_to_radeon_only() {
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
 fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
+    if first_said(&SAID, hash) {
         tracing::warn!(
             hash,
             title = format_args!("{title:#x}"),
@@ -2351,6 +2494,38 @@ fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
             "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_DROP_UNBUILT_RT=0 runs it)"
         );
     }
+}
+
+/// Once per program for a warning said once per program (`said`: the programs it was said
+/// of): whether `hash` is new to it. A thread asks the shared list only the first time it meets
+/// the program for that warning, so a bind of a program said before takes no shared lock and
+/// compares no strings. (Its own set holds a hash of the pair: a collision would only leave a
+/// warning unsaid.)
+fn first_said(said: &'static Mutex<Vec<String>>, hash: &str) -> bool {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashSet<u64>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
+    }
+    let key = {
+        let mut h = std::hash::DefaultHasher::new();
+        (std::ptr::from_ref(said) as usize).hash(&mut h);
+        hash.hash(&mut h);
+        h.finish()
+    };
+    if SEEN.with_borrow(|s| s.contains(&key)) {
+        return false;
+    }
+    let first = {
+        let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+        let first = !said.iter().any(|h| h == hash);
+        if first {
+            said.push(hash.to_owned());
+        }
+        first
+    };
+    SEEN.with_borrow_mut(|s| s.insert(key));
+    first
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -3036,14 +3211,19 @@ fn slots_snapshot() -> (SlotsSeen, u64) {
 /// keeps and the titles whose readers it keeps are the registry's as this pass sees it; then
 /// every distinct title's readers ([`readers_into`]) are appended to `held`. What the slots
 /// showed before a read again is returned, to be dropped by the caller with no lock held.
+///
+/// Also the epochs ([`SLOTS_EPOCH`], [`MAP_EPOCH`]) `slots` and the readers stand at: both are
+/// read under their locks, which every change takes.
 fn slot_owners(
     slots: &mut SlotsSeen,
     epoch: u64,
     held: &mut smallvec::SmallVec<[Arc<Generation>; 16]>,
-) -> SlotsSeen {
+) -> (SlotsSeen, (u64, u64)) {
     let guard = map_read();
     let heap = heap_slots();
-    let retired = if SLOTS_EPOCH.load(Ordering::Relaxed) == epoch {
+    let now = SLOTS_EPOCH.load(Ordering::Relaxed);
+    let stands = (now, MAP_EPOCH.load(Ordering::Relaxed));
+    let retired = if now == epoch {
         SlotsSeen::new()
     } else {
         std::mem::replace(slots, read_slots(heap.as_ref()))
@@ -3061,7 +3241,51 @@ fn slot_owners(
             }
         }
     }
-    retired
+    (retired, stands)
+}
+
+/// The last full pass of [`heap_structures`] on this thread: the list it kept for (its id, new
+/// at every reset), the epochs it stood at ([`slot_owners`]), the slots it read (handle and
+/// title address) and how many showed a structure. While the list and both epochs are the
+/// same, the list already keeps all a full pass would give it again (its keeps are once per
+/// object), so a dispatch only asks the slots' records again.
+struct HeapMemo {
+    list: u64,
+    stands: (u64, u64),
+    slots: smallvec::SmallVec<[(u64, u64); 16]>,
+    shown: usize,
+}
+
+/// Whether [`heap_memo`] is used; `LARP_RT_HEAP_MEMO=0` makes every dispatch take the full
+/// pass, as before (for A/B runs).
+fn heap_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var_os("LARP_RT_HEAP_MEMO").is_some_and(|v| v == "0");
+        tracing::debug!("host ray tracing: heap structure passes {}", if on { "memoised per list" } else { "full at every dispatch (memo off)" });
+        on
+    })
+}
+
+thread_local! {
+    static HEAP_MEMO: std::cell::RefCell<Option<HeapMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`heap_structures`] without the full pass, if this thread's memo ([`HeapMemo`]) stands for
+/// `list`: every slot it read still named by its record. The count of slots that showed a
+/// structure then.
+fn heap_memo(list: &HostList) -> Option<usize> {
+    if !heap_memo_on() {
+        return None;
+    }
+    HEAP_MEMO.with_borrow(|m| {
+        let m = m.as_ref()?;
+        let stands = (SLOTS_EPOCH.load(Ordering::Relaxed), MAP_EPOCH.load(Ordering::Relaxed));
+        (m.list == list.id()
+            && m.stands == stands
+            && m.slots.iter().all(|&(handle, title)| crate::descriptor::structure_view_at(handle) == Some(title)))
+        .then_some(m.shown)
+    })
 }
 
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
@@ -3076,6 +3300,13 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     }
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    // Nothing changed since this list's last pass on this thread: it keeps all it would keep.
+    if let Some(shown) = heap_memo(list) {
+        if shown == 0 {
+            none_shown(hash);
+        }
+        return true;
+    }
     // One lock for the slots: what each shows, and the epoch it was read at.
     let (mut slots, mut epoch) = slots_snapshot();
     // A slot the title wrote with another view since is let go of here. The title writes
@@ -3106,9 +3337,18 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     // give is kept, and what a read again replaced dropped, after both are
     // let go of.
     let mut held: smallvec::SmallVec<[Arc<Generation>; 16]> = smallvec::SmallVec::new();
-    let retired = slot_owners(&mut slots, epoch, &mut held);
+    let (retired, stands) = slot_owners(&mut slots, epoch, &mut held);
     drop(retired);
     let shown = slots.iter().filter(|slot| slot.now.is_some()).count();
+    // Remembered only if every slot shows something: a slot not made is made again by the
+    // next dispatch's full pass.
+    let memo = (shown == slots.len() && heap_memo_on()).then(|| HeapMemo {
+        list: list.id(),
+        stands,
+        slots: slots.iter().map(|slot| (slot.handle, slot.title)).collect(),
+        shown,
+    });
+    HEAP_MEMO.with_borrow_mut(|m| *m = memo);
     for slot in slots {
         match slot.now {
             Some(SlotNow::Generation(g)) => keep_generation(list, g),
@@ -3120,17 +3360,22 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         keep_generation(list, g);
     }
     if shown == 0 {
-        H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program that picks structures from the view heap is dispatched while no heap slot \
-                 shows a structure: a slot its records name holds no structure view of the layer's"
-            );
-        });
+        none_shown(hash);
     }
     true
+}
+
+/// A dispatch of [`heap_structures`] while no heap slot shows a structure: counted, said once.
+fn none_shown(hash: &str) {
+    H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            hash,
+            "host ray tracing: a program that picks structures from the view heap is dispatched while no heap slot \
+             shows a structure: a slot its records name holds no structure view of the layer's"
+        );
+    });
 }
 
 /// The slots showing a host top level and the empty one, and the [`H`] counts.
@@ -3165,9 +3410,7 @@ pub(crate) fn counters() -> Option<u64> {
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
+    if first_said(&SAID, hash) {
         tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
     }
 }
@@ -3190,9 +3433,7 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
     } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
+        if first_said(&SAID, hash) {
             tracing::warn!(
                 hash,
                 "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
@@ -3688,6 +3929,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copy_positions.then_some(&ready.copies._pool),
         );
         let pre_barriers = pre_targets.map(pool_uav_barrier);
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
         l.flush_pending_barriers();
@@ -3721,6 +3963,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
             }
         }
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
         recording.attach(l);
         if let Some(n) = compact {
             C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -5897,6 +6140,19 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
     barriers
 }
 
+/// Records the wait `wait` on one side of a structure copy, under Wine only.
+/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the
+/// build and trace stages. The Vulkan spec allows that, but on NVIDIA's
+/// driver it did not hold the copy back: loads that compact many structures
+/// faulted the card (an MMU fault at an address never mapped) until a barrier
+/// named the copy stage. On Windows the UAV barriers are enough, and nothing
+/// is recorded.
+fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if crate::host::on_wine() {
+        crate::barriers::wait(l, wait);
+    }
+}
+
 /// [`scoped_uav_barriers`], or the single global UAV barrier when no
 /// specific resource is known.
 fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
@@ -7978,6 +8234,58 @@ mod cpu_overhaul_tests {
         assert_eq!(c.get(6, 1).as_deref(), Some(&60));
     }
 
+    #[test]
+    fn stale_tables_retire_together_without_releasing_recorded_owners() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(0);
+        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
+        let tables: Vec<_> = (0..super::LIVE_SCOPED as u64)
+            .map(|id| {
+                let table = Arc::new(id);
+                let weak = Arc::downgrade(&table);
+                cache.write().unwrap().put(5, Some(id), table);
+                weak
+            })
+            .collect();
+        let recording = cache.read().unwrap().get(5, 0).unwrap();
+        assert!(sweep(5).is_none());
+        assert!(sweep(5).is_none());
+        assert!(sweep(6).is_none());
+        let reader = cache.read().unwrap();
+        assert!(sweep(6).is_none());
+        drop(reader);
+
+        let old = sweep(7).unwrap();
+        assert!(cache.read().unwrap().get(5, 0).is_none());
+        assert!(sweep(8).is_none());
+        assert!(sweep(8).is_none());
+        assert!(tables.iter().all(|t| t.upgrade().is_some()));
+        drop(old);
+        assert!(tables[1..].iter().all(|t| t.upgrade().is_none()));
+        assert_eq!(*recording, 0);
+        drop(recording);
+        assert!(tables[0].upgrade().is_none());
+    }
+
+    #[test]
+    fn rebuild_between_sweeps_keeps_the_new_table() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(0);
+        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
+        cache.write().unwrap().put(5, None, Arc::new(50));
+        assert!(sweep(6).is_none());
+        let old = cache.write().unwrap().put(6, None, Arc::new(60));
+        assert_eq!(old.len(), 1);
+        assert!(sweep(7).is_none());
+        assert_eq!(cache.read().unwrap().get(6, 1).as_deref(), Some(&60));
+        assert!(sweep(7).is_some());
+        let mut kept = cache.write().unwrap();
+        kept.put(6, None, Arc::new(61));
+        assert!(kept.get(6, 1).is_none());
+        kept.put(7, None, Arc::new(70));
+        assert_eq!(kept.get(7, 1).as_deref(), Some(&70));
+    }
+
     /// A record of a structure in `resource` at `gpu`, for [`MAP`](super::MAP).
     fn structure(resource: &ID3D12Resource, gpu: u64, top: bool) -> Structure {
         Structure {
@@ -8147,7 +8455,7 @@ mod cpu_overhaul_tests {
         // A concurrent show() retargets the slot before the final pass.
         heap_slots_mut().get_or_insert_with(Default::default).by_handle.insert(handle, (new_title, Some(shown(&new))));
         let mut held = smallvec::SmallVec::new();
-        let retired = slot_owners(&mut slots, epoch, &mut held);
+        let (retired, _) = slot_owners(&mut slots, epoch, &mut held);
         assert!(retired.iter().any(|s| s.handle == handle && s.title == old_title), "the earlier read is handed back");
         let slot = slots.iter().find(|s| s.handle == handle).unwrap();
         assert_eq!(slot.title, new_title);
@@ -8159,7 +8467,7 @@ mod cpu_overhaul_tests {
         // tests may move the epoch meanwhile: the outcome is checked, not the path).
         let (mut again, at) = slots_snapshot();
         held.clear();
-        drop(slot_owners(&mut again, at, &mut held));
+        drop(slot_owners(&mut again, at, &mut held).0);
         assert!(again.iter().any(|s| s.handle == handle && s.title == new_title));
         assert!(held.iter().any(|g| Arc::ptr_eq(g, &new)));
         drop((slots, again, held));
